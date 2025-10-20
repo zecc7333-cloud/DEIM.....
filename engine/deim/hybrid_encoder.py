@@ -97,6 +97,51 @@ class ConvNormLayer(nn.Module):
         return self.act(self.norm(self.conv(x)))
 
 
+class AlignHead(nn.Module):
+    def __init__(self, ch_in, ch_out, act='silu'):
+        super().__init__()
+        self.proj = nn.Sequential(OrderedDict([
+            ('conv1', nn.Conv2d(ch_in, ch_out, 1, 1, 0, bias=False)),
+            ('bn1', nn.BatchNorm2d(ch_out)),
+            ('act1', get_activation(act)),
+            ('dw', nn.Conv2d(ch_out, ch_out, 3, 1, 1, groups=ch_out, bias=False)),
+            ('bn2', nn.BatchNorm2d(ch_out)),
+            ('act2', get_activation(act)),
+        ]))
+
+    def forward(self, x):
+        return self.proj(x)
+
+
+class GatedFusion(nn.Module):
+    def __init__(self, channels, reduction=4, act='silu', method='sigmoid'):
+        super().__init__()
+        hidden = max(1, channels // reduction)
+        self.fc1 = nn.Linear(2 * channels, hidden)
+        self.act = get_activation(act)
+        self.fc2 = nn.Linear(hidden, 2 * channels)
+        self.method = method
+
+    def forward(self, x1, x2):
+        b, c, h, w = x1.shape
+        assert x2.shape[0] == b and x2.shape[1] == c and x2.shape[2] == h and x2.shape[3] == w, "GatedFusion expects same shape for both inputs"
+        s1 = x1.mean(dim=(2, 3))
+        s2 = x2.mean(dim=(2, 3))
+        s = torch.cat([s1, s2], dim=1)
+        s = self.fc2(self.act(self.fc1(s)))
+        g1, g2 = s.split(c, dim=1)
+        if self.method == 'softmax':
+            g = torch.stack([g1, g2], dim=1)
+            g = torch.softmax(g, dim=1)
+            g1, g2 = g[:, 0, :], g[:, 1, :]
+            w1 = g1.unsqueeze(-1).unsqueeze(-1)
+            w2 = g2.unsqueeze(-1).unsqueeze(-1)
+        else:
+            w1 = torch.sigmoid(g1).unsqueeze(-1).unsqueeze(-1)
+            w2 = torch.sigmoid(g2).unsqueeze(-1).unsqueeze(-1)
+        return x1 * w1, x2 * w2
+
+
 # TODO, add activation for cv1 following YOLOv10
 # self.cv1 = Conv(c1, c2, 1, 1)
 # self.cv2 = Conv(c2, c2, k=k, s=s, g=c2, act=False)
@@ -300,6 +345,11 @@ class HybridEncoder(nn.Module):
                  act='silu',
                  eval_spatial_size=None,
                  version='dfine',
+                 align_input_proj=False,
+                 use_gated_fusion=False,
+                 gate_reduction=4,
+                 gate_act='silu',
+                 gate_method='sigmoid',
                  ):
         super().__init__()
         self.in_channels = in_channels
@@ -315,12 +365,20 @@ class HybridEncoder(nn.Module):
         # channel projection
         self.input_proj = nn.ModuleList()
         for in_channel in in_channels:
-            proj = nn.Sequential(OrderedDict([
-                    ('conv', nn.Conv2d(in_channel, hidden_dim, kernel_size=1, bias=False)),
-                    ('norm', nn.BatchNorm2d(hidden_dim))
-                ]))
+            if align_input_proj:
+                proj = AlignHead(in_channel, hidden_dim, act=act)
+            else:
+                proj = nn.Sequential(OrderedDict([
+                        ('conv', nn.Conv2d(in_channel, hidden_dim, kernel_size=1, bias=False)),
+                        ('norm', nn.BatchNorm2d(hidden_dim))
+                    ]))
 
             self.input_proj.append(proj)
+        
+        self.use_gated_fusion = use_gated_fusion
+        self.gate_reduction = gate_reduction
+        self.gate_act = gate_act
+        self.gate_method = gate_method
 
         # encoder transformer
         encoder_layer = TransformerEncoderLayer(
@@ -361,6 +419,18 @@ class HybridEncoder(nn.Module):
                 RepNCSPELAN4(hidden_dim * 2, hidden_dim, hidden_dim * 2, round(expansion * hidden_dim // 2), round(3 * depth_mult), act=act) \
                 if version == 'dfine' else CSPLayer(hidden_dim * 2, hidden_dim, round(3 * depth_mult), act=act, expansion=expansion, bottletype=VGGBlock)
             )
+
+        # gated fusion modules (optional)
+        if self.use_gated_fusion:
+            num_fuse = len(in_channels) - 1
+            self.fpn_gates = nn.ModuleList([
+                GatedFusion(hidden_dim, reduction=self.gate_reduction, act=self.gate_act, method=self.gate_method)
+                for _ in range(num_fuse)
+            ])
+            self.pan_gates = nn.ModuleList([
+                GatedFusion(hidden_dim, reduction=self.gate_reduction, act=self.gate_act, method=self.gate_method)
+                for _ in range(num_fuse)
+            ])
 
         self._reset_parameters()
 
@@ -416,10 +486,13 @@ class HybridEncoder(nn.Module):
         for idx in range(len(self.in_channels) - 1, 0, -1):
             feat_heigh = inner_outs[0]
             feat_low = proj_feats[idx - 1]
-            feat_heigh = self.lateral_convs[len(self.in_channels) - 1 - idx](feat_heigh)
+            fpn_idx = len(self.in_channels) - 1 - idx
+            feat_heigh = self.lateral_convs[fpn_idx](feat_heigh)
             inner_outs[0] = feat_heigh
             upsample_feat = F.interpolate(feat_heigh, scale_factor=2., mode='nearest')
-            inner_out = self.fpn_blocks[len(self.in_channels)-1-idx](torch.concat([upsample_feat, feat_low], dim=1))
+            if self.use_gated_fusion:
+                upsample_feat, feat_low = self.fpn_gates[fpn_idx](upsample_feat, feat_low)
+            inner_out = self.fpn_blocks[fpn_idx](torch.concat([upsample_feat, feat_low], dim=1))
             inner_outs.insert(0, inner_out)
 
         outs = [inner_outs[0]]
@@ -427,6 +500,8 @@ class HybridEncoder(nn.Module):
             feat_low = outs[-1]
             feat_height = inner_outs[idx + 1]
             downsample_feat = self.downsample_convs[idx](feat_low)
+            if self.use_gated_fusion:
+                downsample_feat, feat_height = self.pan_gates[idx](downsample_feat, feat_height)
             out = self.pan_blocks[idx](torch.concat([downsample_feat, feat_height], dim=1))
             outs.append(out)
 

@@ -428,6 +428,9 @@ class DFINETransformer(nn.Module):
                  reg_scale=4.,
                  layer_scale=1,
                  mlp_act='relu',
+                 use_qfm=False,
+                 qfm_reduction=4,
+                 qfm_act='relu',
                  ):
         super().__init__()
         assert len(feat_channels) <= num_levels
@@ -453,6 +456,16 @@ class DFINETransformer(nn.Module):
         assert cross_attn_method in ('default', 'discrete'), ''
         self.cross_attn_method = cross_attn_method
         self.query_select_method = query_select_method
+
+        # Query-aware Feature Modulation (optional)
+        self.use_qfm = use_qfm
+        if self.use_qfm:
+            hidden = max(1, hidden_dim // qfm_reduction)
+            self.qfm_mlp = nn.Sequential(OrderedDict([
+                ('fc1', nn.Linear(hidden_dim, hidden)),
+                ('act', get_activation(qfm_act)),
+                ('fc2', nn.Linear(hidden, 2 * hidden_dim)),
+            ]))
 
         # backbone feature projection
         self._build_input_proj_layer(feat_channels)
@@ -722,6 +735,15 @@ class DFINETransformer(nn.Module):
 
         init_ref_contents, init_ref_points_unact, enc_topk_bboxes_list, enc_topk_logits_list = \
             self._get_decoder_input(memory, spatial_shapes, denoising_logits, denoising_bbox_unact)
+
+        # Query-aware Feature Modulation (QFM)
+        if self.use_qfm:
+            q_avg = init_ref_contents.mean(dim=1)
+            scale_bias = self.qfm_mlp(q_avg)
+            scale, bias = torch.chunk(scale_bias, 2, dim=-1)
+            scale = torch.tanh(scale)
+            bias = torch.tanh(bias)
+            memory = memory * (1 + scale.unsqueeze(1)) + bias.unsqueeze(1)
 
         # decoder
         out_bboxes, out_logits, out_corners, out_refs, pre_bboxes, pre_logits = self.decoder(

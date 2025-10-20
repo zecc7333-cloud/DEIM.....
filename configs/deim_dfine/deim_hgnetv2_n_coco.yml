@@ -42,3 +42,11 @@ train_dataloader:
     mixup_epochs: [4, 78]
     stop_epoch: 148
     base_size_repeat: ~
+
+# Innovations (channel-aligned) for deim_hgnetv2_n
+HybridEncoder:
+  align_input_proj: True
+  use_gated_fusion: True
+
+DFINETransformer:
+  use_qfm: True
